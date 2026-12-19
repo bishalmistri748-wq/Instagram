@@ -1,118 +1,241 @@
-"""
-downloader.py — Orchestrates a single download request end-to-end:
-validate URL -> dedupe/queue -> extract -> validate size -> send -> cleanup -> log.
-
-Handlers call `process_download_request`; everything else about the
-pipeline lives here so handlers stay thin.
-"""
+"""Low-level yt-dlp wrapper. Public content only: no cookies, no login, no bypassing."""
 from __future__ import annotations
 
-from aiogram import Bot
-from aiogram.types import FSInputFile, Message
+import asyncio
+import threading
+from concurrent.futures import Future
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Awaitable, Callable
 
-from config import config
-from database import db
-from services import cleanup
-from services.instagram import ExtractionError, download_public_media
-from services.queue import download_queue
-from utils.logger import logger
-from utils.validators import InvalidInstagramURL, normalize_instagram_url
+import yt_dlp
+from yt_dlp.utils import DownloadCancelled
+
+from utils.logger import get_logger
+
+log = get_logger(__name__)
+
+# (downloaded_bytes, total_bytes or None, speed bytes/s or None)
+ProgressCallback = Callable[[int, "int | None", "float | None"], Awaitable[None]]
+
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".webm", ".mkv"}
+
+_MESSAGES = {
+    "restricted": "Instagram wouldn't serve this link without a login. The post may be private or restricted, "
+                  "or Instagram is limiting requests right now.",
+    "not_found": "This post could not be found. It may have been deleted or the link is wrong.",
+    "no_video": "This post doesn't contain a downloadable video.",
+    "unsupported": "This kind of link isn't supported. Send a public Reel, video post or carousel link.",
+    "too_large": "The video is larger than Telegram allows bots to send.",
+    "timeout": "The download took too long and was stopped. Please try again.",
+    "network": "A temporary network problem occurred. Please try again in a moment.",
+    "cancelled": "The download was cancelled.",
+    "failed": "Something went wrong while downloading this video. Please try again later.",
+}
 
 
-class DownloadOutcome:
-    SUCCESS = "success"
-    FAILED = "failed"
-    DUPLICATE = "duplicate"
-    BUSY = "busy"
-    TOO_LARGE = "too_large"
-    INVALID_URL = "invalid_url"
+class DownloadError(Exception):
+    """Failure with a message that is safe to show to end users."""
+
+    def __init__(self, code: str, *, transient: bool = False) -> None:
+        super().__init__(code)
+        self.code = code
+        self.transient = transient
+        self.user_message = _MESSAGES.get(code, _MESSAGES["failed"])
 
 
-async def process_download_request(bot: Bot, message: Message, raw_url: str) -> str:
-    """
-    Runs the full pipeline for one URL, editing `progress_msg` as it goes.
-    Returns a DownloadOutcome constant for the caller to log/react to.
-    """
-    user_id = message.from_user.id
+def classify(raw: str) -> DownloadError:
+    """Map a raw yt-dlp error string to a user-safe DownloadError."""
+    text = raw.lower()
+    if any(s in text for s in (
+        "login required", "log in", "logged in", "logged-in", "cookies", "private", "rate-limit",
+        "rate limit", "empty media response", "age-restricted", "age restricted", "checkpoint",
+        "429", "too many requests", "not granting access",
+    )):
+        return DownloadError("restricted")
+    if any(s in text for s in ("404", "not found", "does not exist", "been removed", "no longer available", "unavailable")):
+        return DownloadError("not_found")
+    if any(s in text for s in ("no video formats", "there is no video", "no video in this post")):
+        return DownloadError("no_video")
+    if "unsupported url" in text:
+        return DownloadError("unsupported")
+    if any(s in text for s in (
+        "timed out", "timeout", "connection", "network", "temporary failure", "name resolution",
+        "urlopen error", "http error 5", "remote end closed", "ssl", "incomplete read", "reset by peer",
+    )):
+        return DownloadError("network", transient=True)
+    return DownloadError("failed")
 
+
+@dataclass(frozen=True)
+class DownloadedFile:
+    path: Path
+    size: int
+    width: int | None
+    height: int | None
+    duration: int | None
+
+
+@dataclass(frozen=True)
+class RawResult:
+    files: list[DownloadedFile]
+    title: str
+    author: str
+    skipped: int
+
+
+class _QuietLogger:
+    def debug(self, msg: str) -> None: ...
+    def info(self, msg: str) -> None: ...
+
+    def warning(self, msg: str) -> None:
+        log.debug("yt-dlp warning: %s", msg)
+
+    def error(self, msg: str) -> None:
+        log.debug("yt-dlp error: %s", msg)
+
+
+def _int(value: object) -> int | None:
     try:
-        url = normalize_instagram_url(raw_url)
-    except InvalidInstagramURL as exc:
-        await message.answer(f"❌ <b>Invalid link</b>\n{exc}")
-        return DownloadOutcome.INVALID_URL
+        return int(value) if value else None  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
 
-    started = await download_queue.try_start(user_id, url)
-    if not started:
-        await message.answer(
-            "⏳ That link is already downloading — hang tight, I won't start it twice."
-        )
-        return DownloadOutcome.DUPLICATE
 
-    progress_msg = await message.answer("🔎 <b>Validating link…</b>")
+def _swallow(fut: Future) -> None:
+    if not fut.cancelled():
+        fut.exception()
 
-    try:
-        async with download_queue.slot():
-            await progress_msg.edit_text(
-                f"⬇️ <b>Downloading…</b>\n"
-                f"<i>Queue slot acquired — {download_queue.active_count()} job(s) active.</i>"
+
+def _run(
+    url: str,
+    work_dir: Path,
+    max_bytes: int,
+    max_items: int,
+    proxy: str,
+    progress: ProgressCallback | None,
+    loop: asyncio.AbstractEventLoop,
+    cancel: threading.Event,
+) -> RawResult:
+    state = {"reason": None}
+
+    def hook(d: dict) -> None:
+        if cancel.is_set():
+            raise DownloadCancelled("cancelled")
+        if d.get("status") != "downloading":
+            return
+        done = int(d.get("downloaded_bytes") or 0)
+        exact_total = d.get("total_bytes")
+        total = exact_total or d.get("total_bytes_estimate")
+        if (exact_total and exact_total > max_bytes) or done > max_bytes:
+            state["reason"] = "too_large"
+            raise DownloadCancelled("too large")
+        if progress is not None:
+            fut = asyncio.run_coroutine_threadsafe(
+                progress(done, int(total) if total else None, d.get("speed")), loop
             )
-            try:
-                result = await download_public_media(url)
-            except ExtractionError as exc:
-                await progress_msg.edit_text(f"❌ <b>Download failed</b>\n{exc}")
-                await db.log_download(user_id, url, "failed", str(exc))
-                await db.increment_download_count(user_id, success=False)
-                return DownloadOutcome.FAILED
+            fut.add_done_callback(_swallow)
 
-            size_mb = result.size_bytes / (1024 * 1024)
-            if size_mb > config.max_telegram_file_mb:
-                cleanup.delete_file(result.file_path)
-                reason = (
-                    f"File is {size_mb:.1f} MB, which exceeds the "
-                    f"{config.max_telegram_file_mb} MB bot upload limit."
-                )
-                await progress_msg.edit_text(f"❌ <b>Too large to send</b>\n{reason}")
-                await db.log_download(user_id, url, "failed", reason)
-                await db.increment_download_count(user_id, success=False)
-                return DownloadOutcome.TOO_LARGE
+    options: dict = {
+        "outtmpl": str(work_dir / "%(id)s_%(playlist_index|0)s.%(ext)s"),
+        "format": "best[ext=mp4]/bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b",
+        "merge_output_format": "mp4",
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "logger": _QuietLogger(),
+        "socket_timeout": 20,
+        "retries": 2,
+        "fragment_retries": 2,
+        "playlistend": max_items,
+        "progress_hooks": [hook],
+        "cachedir": False,
+        "ignoreconfig": True,
+        "restrictfilenames": True,
+    }
+    if proxy:
+        options["proxy"] = proxy
 
-            await progress_msg.edit_text("📤 <b>Uploading to Telegram…</b>")
-            try:
-                caption = _build_caption(result.title, size_mb)
-                await message.answer_video(
-                    FSInputFile(result.file_path),
-                    caption=caption,
-                    width=result.width,
-                    height=result.height,
-                    duration=int(result.duration) if result.duration else None,
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("Telegram upload failed")
-                await progress_msg.edit_text(
-                    "❌ <b>Upload failed</b>\nTelegram rejected the file. Please try again."
-                )
-                await db.log_download(user_id, url, "failed", f"telegram upload: {exc}")
-                await db.increment_download_count(user_id, success=False)
-                return DownloadOutcome.FAILED
-            finally:
-                cleanup.delete_file(result.file_path)
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = ydl.extract_info(url, download=True)
+    except Exception as exc:  # noqa: BLE001 - everything is mapped to a DownloadError below
+        if state["reason"] == "too_large":
+            raise DownloadError("too_large") from exc
+        if cancel.is_set() or isinstance(exc, DownloadCancelled):
+            raise DownloadError("cancelled") from exc
+        log.info("yt-dlp failed for %s: %s", url, exc)
+        raise classify(str(exc)) from exc
 
-            await progress_msg.delete()
-            await db.log_download(user_id, url, "success")
-            await db.increment_download_count(user_id, success=True)
-            await db.increment_today_usage(user_id)
-            return DownloadOutcome.SUCCESS
+    if not info:
+        raise DownloadError("failed")
+
+    entries = [e for e in (info.get("entries") or []) if e] or [info]
+    candidates: list[tuple[Path, dict]] = []
+    for entry in entries:
+        for item in entry.get("requested_downloads") or []:
+            filepath = item.get("filepath") or item.get("filename")
+            if filepath:
+                candidates.append((Path(filepath), entry))
+    if not candidates:
+        candidates = [(p, info) for p in sorted(work_dir.iterdir()) if p.is_file()]
+
+    files: list[DownloadedFile] = []
+    seen: set[Path] = set()
+    skipped = oversize = 0
+    for path, entry in candidates:
+        if path in seen or not path.is_file() or path.suffix == ".part":
+            continue
+        seen.add(path)
+        if path.suffix.lower() not in VIDEO_EXTENSIONS:
+            skipped += 1
+            continue
+        size = path.stat().st_size
+        if size > max_bytes:
+            skipped += 1
+            oversize += 1
+            continue
+        files.append(DownloadedFile(path, size, _int(entry.get("width")), _int(entry.get("height")), _int(entry.get("duration"))))
+
+    if not files:
+        raise DownloadError("too_large" if oversize else "no_video")
+
+    text = (info.get("description") or info.get("title") or "").strip()
+    title = text.splitlines()[0][:150] if text else ""
+    author = str(info.get("uploader_id") or info.get("uploader") or info.get("channel") or "")
+    return RawResult(files=files, title=title, author=author, skipped=skipped)
+
+
+async def download_media(
+    url: str,
+    work_dir: Path,
+    *,
+    max_bytes: int,
+    max_items: int,
+    timeout: int,
+    retries: int,
+    proxy: str = "",
+    progress: ProgressCallback | None = None,
+) -> RawResult:
+    """Download in a worker thread with a hard timeout and retries on transient network errors."""
+    loop = asyncio.get_running_loop()
+    cancel = threading.Event()
+    try:
+        async with asyncio.timeout(timeout):
+            attempt = 0
+            while True:
+                try:
+                    return await asyncio.to_thread(
+                        _run, url, work_dir, max_bytes, max_items, proxy, progress, loop, cancel
+                    )
+                except DownloadError as exc:
+                    if exc.transient and attempt < retries:
+                        attempt += 1
+                        log.warning("Transient failure (%s), retry %d/%d", exc.code, attempt, retries)
+                        await asyncio.sleep(2 * attempt)
+                        continue
+                    raise
+    except TimeoutError as exc:
+        raise DownloadError("timeout") from exc
     finally:
-        await download_queue.finish(user_id, url)
-
-
-def _build_caption(title: str, size_mb: float) -> str:
-    safe_title = (title or "Instagram video").strip()
-    if len(safe_title) > 150:
-        safe_title = safe_title[:147] + "..."
-    return (
-        f"✅ <b>Download complete</b>\n"
-        f"🎬 {safe_title}\n"
-        f"💾 {size_mb:.1f} MB\n"
-        f"✨ Delivered by your Premium Downloader"
-    )
+        cancel.set()  # stops a lingering thread at its next progress tick

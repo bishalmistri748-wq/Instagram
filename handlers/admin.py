@@ -1,225 +1,454 @@
-"""
-handlers/admin.py — Admin-only panel. Every handler here double-checks
-`is_admin` itself (not just relying on the middleware/filter wiring)
-because admin actions are destructive/sensitive enough to deserve a
-belt-and-suspenders check.
-"""
+"""Admin panel. Every handler in this router is protected by AdminGuard (checked on every single action)."""
 from __future__ import annotations
 
 import asyncio
+from typing import Any, Awaitable, Callable
 
-from aiogram import Bot, F, Router
-from aiogram.filters import Command, StateFilter
+from aiogram import BaseMiddleware, Bot, F, Router
+from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, Message, TelegramObject
 
-from config import config
-from database import db
-from keyboards import CB, admin_panel, cancel_admin_action, main_menu
-from utils.logger import logger
+import keyboards as kb
+from config import Config
+from database import Database, User
+from utils.helpers import badge, display_name, esc, fmt_date, fmt_datetime, human_size, show
+from utils.logger import get_logger
 
+log = get_logger(__name__)
 router = Router(name="admin")
+
+USERS_PER_PAGE = 8
+_broadcast_task: asyncio.Task[None] | None = None
+
+
+class AdminGuard(BaseMiddleware):
+    """Runs before every admin handler. `is_admin` is derived from ADMIN_IDS only, never from user input."""
+
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: dict[str, Any],
+    ) -> Any:
+        if data.get("is_admin") is True:
+            return await handler(event, data)
+        user = data.get("event_from_user")
+        log.warning("Blocked admin action from non-admin %s", user.id if user else "unknown")
+        if isinstance(event, CallbackQuery):
+            await event.answer("⛔ Admins only.", show_alert=True)
+        elif isinstance(event, Message):
+            await event.answer("⛔ <b>Admins only.</b>")
+        return None
+
+
+router.message.middleware(AdminGuard())
+router.callback_query.middleware(AdminGuard())
 
 
 class AdminStates(StatesGroup):
-    waiting_broadcast = State()
-    waiting_ban_id = State()
-    waiting_unban_id = State()
+    find_user = State()
+    broadcast = State()
+    broadcast_confirm = State()
 
 
-def _require_admin(user_id: int) -> bool:
-    return user_id in config.admin_ids
+def _not_command(message: Message) -> bool:
+    return not (message.text and message.text.startswith("/"))
 
 
-@router.message(Command("admin"))
-async def cmd_admin(message: Message) -> None:
-    if not _require_admin(message.from_user.id):
-        await message.answer("🚫 This command is restricted to administrators.")
-        return
-    await message.answer("🛠 <b>Admin Panel</b>", reply_markup=admin_panel())
+def _is_plain_text(message: Message) -> bool:
+    return bool(message.text) and not message.text.startswith("/")
 
 
-@router.callback_query(F.data == CB.ADMIN_PANEL)
-async def cb_admin_panel(callback: CallbackQuery) -> None:
-    if not _require_admin(callback.from_user.id):
-        await callback.answer("🚫 Admins only.", show_alert=True)
-        return
-    await callback.message.edit_text("🛠 <b>Admin Panel</b>", reply_markup=admin_panel())
-    await callback.answer()
+# ----- renderers --------------------------------------------------------------------
+async def overview_text(db: Database) -> str:
+    s = await db.global_stats()
+    u, d = s["users"], s["downloads"]
+    rate = (d["success"] * 100 / d["total"]) if d.get("total") else 0
+    return (
+        "🛠 <b>Admin Panel — Overview</b>\n\n"
+        "👥 <b>Users</b>\n"
+        f"• Registered: <b>{u['total']}</b>\n"
+        f"• Active (24h): <b>{u['active_24h']}</b>  •  Active (7d): <b>{u['active_7d']}</b>\n"
+        f"• Premium: <b>{u['premium']}</b>  •  Banned: <b>{u['banned']}</b>\n\n"
+        "📥 <b>Downloads</b>\n"
+        f"• Total: <b>{d['total']}</b>  •  Today: <b>{d['today']}</b>\n"
+        f"• ✅ Successful: <b>{d['success']}</b>  •  ❌ Failed: <b>{d['failed']}</b>\n"
+        f"• Success rate: <b>{rate:.1f}%</b>\n"
+        f"• Data delivered: <b>{human_size(d['bytes'])}</b>\n\n"
+        f"🔧 Maintenance: <b>{'ON 🔴' if db.maintenance else 'OFF 🟢'}</b>"
+    )
 
 
-@router.callback_query(F.data == CB.ADMIN_STATS)
-async def cb_admin_stats(callback: CallbackQuery) -> None:
-    if not _require_admin(callback.from_user.id):
-        await callback.answer("🚫 Admins only.", show_alert=True)
-        return
-    stats = await db.get_stats()
-    maintenance = await db.get_maintenance()
+async def download_stats_text(db: Database) -> str:
+    s = await db.global_stats()
+    d = s["downloads"]
+    rate = (d["success"] * 100 / d["total"]) if d.get("total") else 0
+    lines = [
+        "📥 <b>Download Statistics</b>\n",
+        f"Total: <b>{d['total']}</b>  •  ✅ <b>{d['success']}</b>  •  ❌ <b>{d['failed']}</b>  •  <b>{rate:.1f}%</b>",
+        f"💎 Premium downloads: <b>{d['premium_success']}</b>  •  🆓 Free/admin: <b>{d['success'] - d['premium_success']}</b>",
+        "\n📅 <b>Last 7 days</b>",
+    ]
+    lines += [f"• {r['day']}: <b>{r['ok']}</b> ok / {r['total']} total" for r in s["per_day"]] or ["• No data yet"]
+    lines.append("\n🏆 <b>Top users</b>")
+    lines += [
+        f"• {esc(display_name(r['user_id'], r['username'], r['first_name']))}: <b>{r['c']}</b>" for r in s["top_users"]
+    ] or ["• No data yet"]
+    lines.append("\n⚠️ <b>Top failure reasons</b>")
+    lines += [f"• {esc(r['error'])}: <b>{r['c']}</b>" for r in s["top_errors"]] or ["• None 🎉"]
+    return "\n".join(lines)
+
+
+async def user_card(db: Database, config: Config, user_id: int) -> tuple[str, Any] | None:
+    user = await db.get_user(user_id)
+    if user is None:
+        return None
+    stats = await db.user_stats(user_id)
+    is_admin = user_id in config.admin_ids
     text = (
-        "📈 <b>Bot Statistics</b>\n\n"
-        f"👥 Total users: <b>{stats['total_users']}</b>\n"
-        f"🟢 Active (24h): <b>{stats['active_users_24h']}</b>\n"
-        f"⭐ Premium users: <b>{stats['premium_users']}</b>\n"
-        f"🚫 Banned users: <b>{stats['banned_users']}</b>\n\n"
-        f"📥 Total downloads: <b>{stats['total_downloads']}</b>\n"
-        f"✅ Successful: <b>{stats['successful_downloads']}</b>\n"
-        f"❌ Failed: <b>{stats['failed_downloads']}</b>\n\n"
-        f"🛠 Maintenance mode: <b>{'ON 🔴' if maintenance else 'OFF 🟢'}</b>"
+        "👤 <b>User</b>\n\n"
+        f"🆔 <code>{user.user_id}</code>\n"
+        f"📛 {esc(user.first_name or '—')}  {('@' + esc(user.username)) if user.username else ''}\n"
+        f"🏅 Plan: <b>{badge(is_admin, user.is_premium)}</b>\n"
+        f"🚦 Status: <b>{'🚫 Banned' if user.is_banned else '✅ Active'}</b>\n"
+        f"⭐ Premium until: <b>{fmt_date(user.premium_until) if user.is_premium else '—'}</b>\n"
+        f"📅 Joined: {fmt_date(user.registered_at)}\n"
+        f"🕘 Last active: {fmt_datetime(user.last_active)}\n"
+        f"📥 Downloads: <b>{stats['success']}</b> ok / <b>{stats['failed']}</b> failed  •  today <b>{stats['today']}</b>\n"
+        f"💎 Premium downloads: <b>{stats['premium_success']}</b>"
     )
-    await callback.message.edit_text(text, reply_markup=admin_panel())
-    await callback.answer()
+    return text, kb.user_card(user, is_admin)
 
 
-@router.callback_query(F.data == CB.ADMIN_MAINTENANCE_ON)
-async def cb_maintenance_on(callback: CallbackQuery) -> None:
-    if not _require_admin(callback.from_user.id):
-        await callback.answer("🚫 Admins only.", show_alert=True)
+async def _send_card(event: Message | CallbackQuery, db: Database, config: Config, user_id: int) -> None:
+    card = await user_card(db, config, user_id)
+    if card is None:
+        await show(event, "❓ <b>User not found.</b>", kb.admin_back())
         return
-    await db.set_maintenance(True)
-    logger.info("Maintenance mode ENABLED by admin %s", callback.from_user.id)
-    await callback.answer("🔴 Maintenance mode enabled.", show_alert=True)
-    await cb_admin_panel(callback)
+    await show(event, card[0], card[1])
 
 
-@router.callback_query(F.data == CB.ADMIN_MAINTENANCE_OFF)
-async def cb_maintenance_off(callback: CallbackQuery) -> None:
-    if not _require_admin(callback.from_user.id):
-        await callback.answer("🚫 Admins only.", show_alert=True)
+async def _notify(bot: Bot, user_id: int, text: str) -> None:
+    try:
+        await bot.send_message(user_id, text)
+    except TelegramAPIError as exc:
+        log.info("Could not notify user %s: %s", user_id, exc)
+
+
+# ----- actions shared by buttons and commands -----------------------------------------
+async def act_ban(db: Database, config: Config, uid: int, ban: bool) -> str:
+    if uid in config.admin_ids:
+        return "⛔ Admins can't be banned."
+    if await db.get_user(uid) is None:
+        return "❓ User not found."
+    await db.set_status(uid, "banned" if ban else "active")
+    log.info("Admin action: user %s %s", uid, "banned" if ban else "unbanned")
+    return f"🚫 User <code>{uid}</code> banned." if ban else f"✅ User <code>{uid}</code> unbanned."
+
+
+async def act_grant(bot: Bot, db: Database, uid: int, days: int) -> str:
+    until = await db.grant_premium(uid, days)
+    if until is None:
+        return "❓ User not found."
+    log.info("Admin action: premium +%d days for %s", days, uid)
+    await _notify(bot, uid, f"💎 <b>Premium activated!</b>\n\nYour Premium is active until <b>{fmt_date(until.isoformat())}</b>. Enjoy higher limits and priority processing! ✨")
+    return f"💎 Premium granted to <code>{uid}</code> until <b>{fmt_date(until.isoformat())}</b>."
+
+
+async def act_revoke(bot: Bot, db: Database, uid: int) -> str:
+    user = await db.get_user(uid)
+    if user is None:
+        return "❓ User not found."
+    if not user.is_premium and not user.premium_until:
+        return "ℹ️ This user has no premium."
+    await db.revoke_premium(uid)
+    log.info("Admin action: premium revoked for %s", uid)
+    await _notify(bot, uid, "ℹ️ Your <b>Premium</b> membership has ended. You're now on the Free plan.")
+    return f"❌ Premium revoked for <code>{uid}</code>."
+
+
+def _uid(value: str | None) -> int | None:
+    try:
+        return int((value or "").strip())
+    except ValueError:
+        return None
+
+
+# ----- panel ------------------------------------------------------------------------
+@router.message(Command("admin"))
+async def cmd_admin(message: Message, state: FSMContext, db: Database) -> None:
+    await state.clear()
+    await message.answer(await overview_text(db), reply_markup=kb.admin_panel(db.maintenance))
+
+
+@router.callback_query(F.data == kb.ADMIN_HOME)
+async def cb_home(cb: CallbackQuery, state: FSMContext, db: Database) -> None:
+    await state.clear()
+    await show(cb, await overview_text(db), kb.admin_panel(db.maintenance))
+
+
+@router.message(Command("stats"))
+async def cmd_stats(message: Message, db: Database) -> None:
+    await message.answer(await overview_text(db), reply_markup=kb.admin_panel(db.maintenance))
+
+
+@router.callback_query(F.data == "adm:stats")
+async def cb_stats(cb: CallbackQuery, db: Database) -> None:
+    await show(cb, await overview_text(db), kb.admin_panel(db.maintenance))
+
+
+@router.callback_query(F.data == "adm:dl")
+async def cb_dl(cb: CallbackQuery, db: Database) -> None:
+    await show(cb, await download_stats_text(db), kb.admin_back())
+
+
+# ----- users ------------------------------------------------------------------------
+@router.callback_query(F.data.startswith("adm:users:"))
+async def cb_users(cb: CallbackQuery, db: Database) -> None:
+    page = _uid((cb.data or "").split(":")[2]) or 0
+    total = await db.count_users()
+    pages = max(1, -(-total // USERS_PER_PAGE))
+    page = max(0, min(page, pages - 1))
+    users = await db.list_users(page * USERS_PER_PAGE, USERS_PER_PAGE)
+    text = f"👥 <b>Users</b> — {total} registered\nPage {page + 1}/{pages}\n\n🚫 banned  •  💎 premium  •  👤 free"
+    await show(cb, text, kb.users_page(users, page, pages))
+
+
+@router.callback_query(F.data.startswith("adm:user:"))
+async def cb_user(cb: CallbackQuery, db: Database, config: Config) -> None:
+    uid = _uid((cb.data or "").split(":")[2])
+    if uid is None:
+        await cb.answer("Invalid user.", show_alert=True)
         return
-    await db.set_maintenance(False)
-    logger.info("Maintenance mode DISABLED by admin %s", callback.from_user.id)
-    await callback.answer("🟢 Maintenance mode disabled.", show_alert=True)
-    await cb_admin_panel(callback)
+    await _send_card(cb, db, config, uid)
 
 
-@router.callback_query(F.data == CB.ADMIN_BROADCAST)
-async def cb_broadcast_prompt(callback: CallbackQuery, state: FSMContext) -> None:
-    if not _require_admin(callback.from_user.id):
-        await callback.answer("🚫 Admins only.", show_alert=True)
+@router.message(Command("user"))
+async def cmd_user(message: Message, command: CommandObject, db: Database, config: Config) -> None:
+    if not command.args:
+        await message.answer("Usage: <code>/user &lt;id or @username&gt;</code>")
         return
-    await state.set_state(AdminStates.waiting_broadcast)
-    await callback.message.edit_text(
-        "📢 <b>Broadcast</b>\n\nSend the message you want to broadcast to all users.",
-        reply_markup=cancel_admin_action(),
-    )
-    await callback.answer()
+    target = await db.find_user(command.args)
+    if target is None:
+        await message.answer("❓ <b>User not found.</b>", reply_markup=kb.admin_back())
+        return
+    await _send_card(message, db, config, target.user_id)
 
 
-@router.message(StateFilter(AdminStates.waiting_broadcast))
-async def do_broadcast(message: Message, state: FSMContext, bot: Bot) -> None:
-    if not _require_admin(message.from_user.id):
+@router.callback_query(F.data == "adm:find")
+async def cb_find(cb: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminStates.find_user)
+    await show(cb, "🔎 <b>Find user</b>\n\nSend the user's numeric ID or @username.\nSend /cancel to abort.", kb.admin_back())
+
+
+@router.message(AdminStates.find_user, _is_plain_text)
+async def on_find(message: Message, state: FSMContext, db: Database, config: Config) -> None:
+    target = await db.find_user(message.text or "")
+    if target is None:
+        await message.answer("❓ <b>User not found.</b> Try another ID/@username, or /cancel.")
         return
     await state.clear()
-    user_ids = await db.all_user_ids()
-    status = await message.answer(f"📢 Broadcasting to {len(user_ids)} users…")
-
-    sent, failed = 0, 0
-    for uid in user_ids:
-        try:
-            await bot.copy_message(
-                chat_id=uid, from_chat_id=message.chat.id, message_id=message.message_id
-            )
-            sent += 1
-        except Exception:  # noqa: BLE001 — user may have blocked the bot, etc.
-            failed += 1
-        await asyncio.sleep(0.05)  # stay well under Telegram's rate limits
-
-    await status.edit_text(f"📢 <b>Broadcast complete</b>\n✅ Sent: {sent}\n❌ Failed: {failed}")
-    logger.info("Broadcast by admin %s: sent=%s failed=%s", message.from_user.id, sent, failed)
+    await _send_card(message, db, config, target.user_id)
 
 
-@router.callback_query(F.data == CB.ADMIN_BAN)
-async def cb_ban_prompt(callback: CallbackQuery, state: FSMContext) -> None:
-    if not _require_admin(callback.from_user.id):
-        await callback.answer("🚫 Admins only.", show_alert=True)
+@router.callback_query(F.data.startswith(("adm:ban:", "adm:unban:")))
+async def cb_ban(cb: CallbackQuery, db: Database, config: Config) -> None:
+    _, action, raw = (cb.data or "").split(":")[:3]
+    uid = _uid(raw)
+    if uid is None:
+        await cb.answer("Invalid user.", show_alert=True)
         return
-    await state.set_state(AdminStates.waiting_ban_id)
-    await callback.message.edit_text(
-        "🚫 <b>Ban User</b>\n\nSend the numeric Telegram user ID to ban.",
-        reply_markup=cancel_admin_action(),
+    result = await act_ban(db, config, uid, action == "ban")
+    await cb.answer(result.replace("<code>", "").replace("</code>", ""), show_alert=True)
+    await _send_card(cb, db, config, uid)
+
+
+@router.callback_query(F.data.startswith("adm:grant:"))
+async def cb_grant(cb: CallbackQuery, bot: Bot, db: Database, config: Config) -> None:
+    parts = (cb.data or "").split(":")
+    uid, days = _uid(parts[2]), _uid(parts[3] if len(parts) > 3 else None)
+    if uid is None or days is None or days <= 0:
+        await cb.answer("Invalid request.", show_alert=True)
+        return
+    result = await act_grant(bot, db, uid, days)
+    await cb.answer(result.replace("<code>", "").replace("</code>", "").replace("<b>", "").replace("</b>", ""), show_alert=True)
+    await _send_card(cb, db, config, uid)
+
+
+@router.callback_query(F.data.startswith("adm:revoke:"))
+async def cb_revoke(cb: CallbackQuery, bot: Bot, db: Database, config: Config) -> None:
+    uid = _uid((cb.data or "").split(":")[2])
+    if uid is None:
+        await cb.answer("Invalid user.", show_alert=True)
+        return
+    result = await act_revoke(bot, db, uid)
+    await cb.answer(result.replace("<code>", "").replace("</code>", ""), show_alert=True)
+    await _send_card(cb, db, config, uid)
+
+
+@router.message(Command("ban", "unban"))
+async def cmd_ban(message: Message, command: CommandObject, db: Database, config: Config) -> None:
+    uid = _uid(command.args)
+    if uid is None:
+        await message.answer(f"Usage: <code>/{command.command} &lt;user_id&gt;</code>")
+        return
+    await message.answer(await act_ban(db, config, uid, command.command == "ban"))
+
+
+@router.message(Command("grant"))
+async def cmd_grant(message: Message, command: CommandObject, bot: Bot, db: Database) -> None:
+    args = (command.args or "").split()
+    uid, days = _uid(args[0] if args else None), _uid(args[1] if len(args) > 1 else "30")
+    if uid is None or days is None or not 1 <= days <= 3650:
+        await message.answer("Usage: <code>/grant &lt;user_id&gt; [days 1-3650]</code> (default 30)")
+        return
+    await message.answer(await act_grant(bot, db, uid, days))
+
+
+@router.message(Command("revoke"))
+async def cmd_revoke(message: Message, command: CommandObject, bot: Bot, db: Database) -> None:
+    uid = _uid(command.args)
+    if uid is None:
+        await message.answer("Usage: <code>/revoke &lt;user_id&gt;</code>")
+        return
+    await message.answer(await act_revoke(bot, db, uid))
+
+
+@router.message(Command("reply"))
+async def cmd_reply(message: Message, command: CommandObject, bot: Bot, db: Database) -> None:
+    parts = (command.args or "").split(maxsplit=1)
+    uid = _uid(parts[0] if parts else None)
+    if uid is None or len(parts) < 2:
+        await message.answer("Usage: <code>/reply &lt;user_id&gt; &lt;message&gt;</code>")
+        return
+    if await db.get_user(uid) is None:
+        await message.answer("❓ User not found.")
+        return
+    try:
+        await bot.send_message(uid, f"💬 <b>Support reply</b>\n\n{esc(parts[1])}")
+        await message.answer("✅ Reply sent.")
+    except TelegramAPIError as exc:
+        await message.answer(f"⚠️ Could not deliver the reply: {esc(exc)}")
+
+
+# ----- maintenance --------------------------------------------------------------------
+@router.callback_query(F.data == "adm:maint")
+async def cb_maint(cb: CallbackQuery, db: Database) -> None:
+    await db.set_maintenance(not db.maintenance)
+    log.info("Maintenance mode %s", "ON" if db.maintenance else "OFF")
+    await cb.answer("🛠 Maintenance ON — users are blocked." if db.maintenance else "🟢 Maintenance OFF — everyone restored.", show_alert=True)
+    await show(cb, await overview_text(db), kb.admin_panel(db.maintenance))
+
+
+@router.message(Command("maintenance"))
+async def cmd_maint(message: Message, command: CommandObject, db: Database) -> None:
+    arg = (command.args or "").strip().lower()
+    if arg in ("on", "off"):
+        await db.set_maintenance(arg == "on")
+        log.info("Maintenance mode %s", arg.upper())
+    elif arg:
+        await message.answer("Usage: <code>/maintenance on|off</code>")
+        return
+    await message.answer(f"🔧 Maintenance is <b>{'ON 🔴 (users blocked, admins unaffected)' if db.maintenance else 'OFF 🟢'}</b>.")
+
+
+# ----- broadcast ----------------------------------------------------------------------
+def _broadcast_running() -> bool:
+    return _broadcast_task is not None and not _broadcast_task.done()
+
+
+async def _start_broadcast_flow(event: Message | CallbackQuery, state: FSMContext) -> None:
+    if _broadcast_running():
+        await show(event, "⏳ A broadcast is already running. Wait for its report first.", kb.admin_back())
+        return
+    await state.set_state(AdminStates.broadcast)
+    await show(
+        event,
+        "📢 <b>Broadcast</b>\n\nSend the message you want to deliver to all active users "
+        "(text, photo, video… anything).\nSend /cancel to abort.",
+        kb.admin_back(),
     )
-    await callback.answer()
 
 
-@router.message(StateFilter(AdminStates.waiting_ban_id))
-async def do_ban(message: Message, state: FSMContext) -> None:
-    if not _require_admin(message.from_user.id):
-        return
+@router.callback_query(F.data == "adm:broadcast")
+async def cb_broadcast(cb: CallbackQuery, state: FSMContext) -> None:
+    await _start_broadcast_flow(cb, state)
+
+
+@router.message(Command("broadcast"))
+async def cmd_broadcast(message: Message, state: FSMContext) -> None:
+    await _start_broadcast_flow(message, state)
+
+
+@router.message(AdminStates.broadcast, _not_command)
+async def on_broadcast_message(message: Message, state: FSMContext, bot: Bot, db: Database) -> None:
+    recipients = await db.broadcast_ids()
+    await state.update_data(chat_id=message.chat.id, message_id=message.message_id)
+    await state.set_state(AdminStates.broadcast_confirm)
+    await message.answer("👆 <b>Preview above.</b>")
+    try:
+        await bot.copy_message(message.chat.id, message.chat.id, message.message_id)
+    except TelegramAPIError:
+        pass
+    await message.answer(f"Send this to <b>{len(recipients)}</b> active user(s)?", reply_markup=kb.broadcast_confirm())
+
+
+@router.callback_query(F.data == "adm:bc:no")
+async def cb_bc_no(cb: CallbackQuery, state: FSMContext, db: Database) -> None:
     await state.clear()
-    text = (message.text or "").strip()
-    if not text.isdigit():
-        await message.answer("❌ That's not a valid numeric user ID.", reply_markup=admin_panel())
-        return
-    target_id = int(text)
-    await db.set_banned(target_id, True)
-    logger.info("User %s banned by admin %s", target_id, message.from_user.id)
-    await message.answer(f"🚫 User <code>{target_id}</code> has been banned.", reply_markup=admin_panel())
+    await show(cb, "❌ Broadcast cancelled.", kb.admin_panel(db.maintenance))
 
 
-@router.callback_query(F.data == CB.ADMIN_UNBAN)
-async def cb_unban_prompt(callback: CallbackQuery, state: FSMContext) -> None:
-    if not _require_admin(callback.from_user.id):
-        await callback.answer("🚫 Admins only.", show_alert=True)
+@router.callback_query(F.data == "adm:bc:yes")
+async def cb_bc_yes(cb: CallbackQuery, state: FSMContext, bot: Bot, db: Database) -> None:
+    global _broadcast_task
+    data = await state.get_data()
+    await state.clear()
+    if not data.get("message_id"):
+        await show(cb, "⌛ This broadcast expired. Start again.", kb.admin_back())
         return
-    await state.set_state(AdminStates.waiting_unban_id)
-    await callback.message.edit_text(
-        "✅ <b>Unban User</b>\n\nSend the numeric Telegram user ID to unban.",
-        reply_markup=cancel_admin_action(),
+    if _broadcast_running():
+        await show(cb, "⏳ A broadcast is already running.", kb.admin_back())
+        return
+    recipients = await db.broadcast_ids()
+    await show(cb, f"📢 <b>Broadcast started</b> for {len(recipients)} user(s). You'll get a report when it's done.", kb.admin_back())
+    _broadcast_task = asyncio.create_task(
+        _run_broadcast(bot, cb.from_user.id, data["chat_id"], data["message_id"], recipients), name="broadcast"
     )
-    await callback.answer()
 
 
-@router.message(StateFilter(AdminStates.waiting_unban_id))
-async def do_unban(message: Message, state: FSMContext) -> None:
-    if not _require_admin(message.from_user.id):
-        return
-    await state.clear()
-    text = (message.text or "").strip()
-    if not text.isdigit():
-        await message.answer("❌ That's not a valid numeric user ID.", reply_markup=admin_panel())
-        return
-    target_id = int(text)
-    await db.set_banned(target_id, False)
-    logger.info("User %s unbanned by admin %s", target_id, message.from_user.id)
-    await message.answer(f"✅ User <code>{target_id}</code> has been unbanned.", reply_markup=admin_panel())
+async def _run_broadcast(bot: Bot, admin_id: int, from_chat: int, message_id: int, recipients: list[int]) -> None:
+    sent = failed = 0
+    try:
+        for uid in recipients:
+            try:
+                await bot.copy_message(uid, from_chat, message_id)
+                sent += 1
+            except TelegramRetryAfter as exc:
+                await asyncio.sleep(exc.retry_after)
+                try:
+                    await bot.copy_message(uid, from_chat, message_id)
+                    sent += 1
+                except TelegramAPIError:
+                    failed += 1
+            except TelegramForbiddenError:
+                failed += 1  # user blocked the bot
+            except TelegramAPIError as exc:
+                log.info("Broadcast to %s failed: %s", uid, exc)
+                failed += 1
+            await asyncio.sleep(0.05)  # stay well below Telegram's ~30 msg/s limit
+    except asyncio.CancelledError:
+        log.info("Broadcast cancelled by shutdown (%d sent)", sent)
+        raise
+    log.info("Broadcast finished: %d sent, %d failed", sent, failed)
+    await _notify(bot, admin_id, f"📢 <b>Broadcast finished</b>\n\n✅ Delivered: <b>{sent}</b>\n❌ Failed: <b>{failed}</b>")
 
 
-@router.callback_query(F.data == CB.ADMIN_CANCEL)
-async def cb_admin_cancel(callback: CallbackQuery, state: FSMContext) -> None:
-    await state.clear()
-    await callback.message.edit_text("🛠 <b>Admin Panel</b>", reply_markup=admin_panel())
-    await callback.answer("Cancelled.")
-
-
-@router.message(Command("grant_premium"))
-async def cmd_grant_premium(message: Message) -> None:
-    """Usage: /grant_premium <user_id> <days|lifetime>
-    Intentionally a typed command (not a button) — this changes billing
-    state and admins should not be able to fat-finger it via a tap."""
-    if not _require_admin(message.from_user.id):
-        await message.answer("🚫 This command is restricted to administrators.")
-        return
-    parts = (message.text or "").split()
-    if len(parts) != 3:
-        await message.answer("Usage: <code>/grant_premium &lt;user_id&gt; &lt;days|lifetime|revoke&gt;</code>")
-        return
-    _, raw_id, raw_days = parts
-    if not raw_id.isdigit():
-        await message.answer("❌ Invalid user ID.")
-        return
-    target_id = int(raw_id)
-
-    if raw_days == "lifetime":
-        await db.set_premium(target_id, None)
-        await message.answer(f"⭐ Granted lifetime premium to <code>{target_id}</code>.")
-    elif raw_days == "revoke":
-        await db.set_premium(target_id, 0)
-        await message.answer(f"🔻 Revoked premium from <code>{target_id}</code>.")
-    elif raw_days.isdigit():
-        await db.set_premium(target_id, int(raw_days))
-        await message.answer(f"⭐ Granted {raw_days} day(s) premium to <code>{target_id}</code>.")
-    else:
-        await message.answer("Usage: <code>/grant_premium &lt;user_id&gt; &lt;days|lifetime|revoke&gt;</code>")
-        return
-    logger.info("Admin %s set premium for %s: %s", message.from_user.id, target_id, raw_days)
+async def shutdown_background() -> None:
+    """Cancel a running broadcast during graceful shutdown."""
+    if _broadcast_running() and _broadcast_task is not None:
+        _broadcast_task.cancel()
+        await asyncio.gather(_broadcast_task, return_exceptions=True)

@@ -1,129 +1,71 @@
-# Premium Instagram Video Downloader — Telegram Bot
+# 📥 Premium Instagram Video Downloader — Telegram Bot
 
-A production-structured aiogram 3.x bot that downloads **public** Instagram
-Reels, video posts, and IGTV links and delivers them in-chat, with a
-premium UI, per-user quotas, an admin panel, and a SQLite-backed usage/stats
-system.
+Paste a **public** Instagram link in Telegram, get the video back. No login, no cookies, no accounts linked.
+Python 3.11+ · aiogram 3 · yt-dlp · SQLite · built for Railway.
 
-## What it does — and deliberately doesn't
+## Features
+- Reels, public video posts, carousel videos (photos are skipped), auto link detection
+- Premium inline UI: 📥 Download Video · 📊 My Statistics · 👤 My Profile · ⭐ Premium Features · 📖 How To Use · 💬 Support
+- Real download progress (bar, size, speed), async downloads, duplicate protection, timeout, file-size check, temp cleanup
+- Priority queue: Premium/admin jobs run before free jobs
+- Daily limits: Free (default 5) · Premium (default 50) · Admin unlimited
+- Admin panel: stats, users, ban/unban, grant/revoke premium, broadcast, maintenance mode
+- Maintenance ON: normal users are blocked, admins keep full access. OFF: instant restore
+- Premium is activated **manually by an admin after you verified payment outside the bot** (no in-chat payments)
 
-- Downloads public Instagram media only. It never logs in, never asks for
-  a password or session cookie, and never attempts to get around a private
-  account or any access control. If a post is private, extraction fails —
-  on purpose.
-- Has no payment integration. The spec explicitly rules out fake payment
-  confirmations, so premium activation is an **admin action**
-  (`/grant_premium`), meant to be triggered after you've verified payment
-  through whatever real payment processor you use outside the bot.
+Private posts, stories and login-only content are **not** supported. The bot never asks for an Instagram password or cookie. If Instagram requires a login, the user gets a clear message.
 
-## Project layout
-
+## Project structure
 ```
-instagram_bot/
-├── main.py              # entrypoint: wiring + polling + graceful shutdown
-├── config.py            # env-based configuration
-├── database.py          # async SQLite layer (users, downloads, quotas, state)
-├── downloader.py         # end-to-end pipeline: validate -> queue -> fetch -> send -> cleanup
-├── keyboards.py          # all inline keyboards
-├── handlers/
-│   ├── start.py         # /start, /help, main menu navigation
-│   ├── download.py      # catches pasted links, enforces quota
-│   ├── profile.py       # profile + stats views
-│   ├── premium.py       # premium info screen (no payment flow)
-│   └── admin.py         # stats, broadcast, ban/unban, maintenance, grant premium
-├── services/
-│   ├── instagram.py     # yt-dlp extraction, run off the event loop
-│   ├── queue.py         # concurrency cap + duplicate-request protection
-│   └── cleanup.py       # temp file deletion + orphan sweeper
-├── utils/
-│   ├── logger.py
-│   ├── validators.py    # strict Instagram URL whitelist/validation
-│   └── middleware.py    # user registration, ban/maintenance gate, rate limit
-├── requirements.txt
-├── .env.example
-└── README.md
+main.py  config.py  database.py  downloader.py  keyboards.py  middlewares.py
+handlers/   start.py download.py profile.py premium.py admin.py
+services/   instagram.py queue.py cleanup.py
+utils/      logger.py validators.py helpers.py
+Procfile  nixpacks.toml (installs ffmpeg on Railway)  requirements.txt  .env.example
 ```
 
-## Setup
-
+## Run locally
 ```bash
-cd instagram_bot
-python3.11 -m venv venv
-source venv/bin/activate          # Windows: venv\Scripts\activate
+python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-
-cp .env.example .env
-# Edit .env: set BOT_TOKEN (from @BotFather) and ADMIN_IDS (your numeric Telegram user ID)
-```
-
-Get your numeric Telegram ID from **@userinfobot** if you don't have it handy.
-
-## Running
-
-```bash
+cp .env.example .env        # then edit BOT_TOKEN and ADMIN_IDS
 python main.py
 ```
+Install `ffmpeg` locally too (needed when Instagram serves separate video/audio streams).
 
-On first run it creates `data/bot.db` (SQLite) and `downloads/` /
-`logs/` directories automatically.
+## Deploy on Railway
+1. Push this folder to a **private** GitHub repo (`.env` is git-ignored).
+2. Railway → **New Project → Deploy from GitHub repo**.
+3. **Variables** tab: `BOT_TOKEN` (from @BotFather), `ADMIN_IDS` (your numeric Telegram ID), `DB_PATH=/data/bot.db`.
+4. **Add a Volume** and mount it at `/data` (otherwise the database resets on every deploy).
+5. Deploy. Logs should show `Starting @your_bot_username`. It is a worker (no port needed).
 
-## Admin commands
+## Environment variables
+| Variable | Default | Meaning |
+|---|---|---|
+| `BOT_TOKEN` | required | Bot token from @BotFather |
+| `ADMIN_IDS` | empty | Comma-separated admin Telegram IDs |
+| `BOT_NAME` | InstaSave Premium | Branding shown to users |
+| `SUPPORT_USERNAME` | empty | Optional @username on the Support button |
+| `PREMIUM_INFO` | generic text | How users should pay/contact you |
+| `DB_PATH` | data/bot.db | SQLite file (use `/data/bot.db` on Railway) |
+| `FREE_DAILY_LIMIT` / `PREMIUM_DAILY_LIMIT` | 5 / 50 | Successful downloads per UTC day |
+| `MAX_FILE_MB` | 50 | Telegram bot upload limit |
+| `DOWNLOAD_TIMEOUT` / `UPLOAD_TIMEOUT` | 180 / 300 | Seconds |
+| `QUEUE_WORKERS` | 3 | Parallel downloads |
+| `MAX_ACTIVE_PER_USER` | 2 | Concurrent jobs per user |
+| `RATE_LIMIT_MAX` / `RATE_LIMIT_WINDOW` | 15 / 30 | Max actions per window (seconds) |
+| `PROXY_URL` | empty | Optional proxy for downloads |
 
-- `/admin` — opens the admin panel (stats, broadcast, ban/unban, maintenance toggle)
-- `/grant_premium <user_id> <days|lifetime|revoke>` — typed on purpose,
-  not a button, since it changes billing state
+## Commands
+Users: `/start /menu /download /mystats /profile /premium /support /help /cancel`
 
-## Deploying to Railway
+Admins: `/admin /stats /user <id|@name> /ban <id> /unban <id> /grant <id> [days] /revoke <id> /broadcast /maintenance on|off /reply <id> <text>`
 
-1. Push this folder to a GitHub repo (Railway deploys from Git).
-2. On [railway.com](https://railway.com), **New Project → Deploy from GitHub repo** → pick the repo.
-   Railway's Nixpacks builder auto-detects Python from `requirements.txt` and
-   `runtime.txt`, and uses the included `Procfile` (`worker: python main.py`)
-   as the start command.
-3. Go to the service's **Variables** tab and add every key from `.env.example`
-   (`BOT_TOKEN`, `ADMIN_IDS`, etc.) — Railway injects these as real env vars,
-   you don't need a `.env` file in the repo.
-4. **Attach a volume** (service → Settings → Volumes → New Volume) mounted at
-   `/app/data`. This is the one thing that actually matters: without it,
-   `data/bot.db` (your users/downloads/premium status) gets wiped every time
-   you redeploy, since Railway's container filesystem is otherwise ephemeral.
-5. Deploy. Check the **Deployments → Logs** tab for `Database connected` and
-   `Start polling` — that confirms it's alive.
-6. The bot has **no plan**, so on the **Free** plan it will sleep when idle
-   and miss messages. Either stay on the 30-day Trial (always-on, $5 credit)
-   or switch to **Hobby ($5/mo)** before the trial runs out if you want it
-   always online.
+Every admin handler passes through a guard that checks `ADMIN_IDS` on each message and each button press.
 
-## Deployment notes
-
-- **Process manager**: run under `systemd`, `supervisord`, or inside Docker
-  with `restart: unless-stopped` — the bot handles `SIGINT`/`SIGTERM` for a
-  clean shutdown (closes DB, bot session, cancels background tasks) but
-  something needs to restart it after a real crash.
-- **Scaling**: this uses long polling, which is single-instance. For
-  multiple replicas, switch to webhooks and move `daily_usage`/dedup state
-  into something shared (e.g. Redis) instead of the current in-memory
-  queue/rate-limit structures.
-- **Instagram extraction is inherently fragile.** Instagram changes its
-  internal endpoints and rate-limits aggressively; yt-dlp needs periodic
-  updates (`pip install -U yt-dlp`) to keep working, and server IPs that do
-  a lot of extraction can get throttled. Expect to monitor failure rates
-  and update the dependency regularly — there's no way around this with any
-  unofficial-API approach, including this one.
-- **File size limit**: standard bots can send files up to 50 MB. If you need
-  larger, you'd need a local Bot API server (Telegram supports this) and a
-  higher `MAX_TELEGRAM_FILE_MB`.
-- **Backups**: `data/bot.db` is the only state that matters — back it up.
-
-## Testing checklist before going live
-
-- [ ] `/start` renders the welcome menu with all buttons working
-- [ ] Pasting a public reel link downloads and sends successfully
-- [ ] Pasting a private-post link fails gracefully with a clear message
-- [ ] Pasting a non-Instagram link is rejected by the validator
-- [ ] Daily quota correctly blocks after `FREE_DAILY_LIMIT` downloads
-- [ ] `/admin` is inaccessible to non-admin user IDs
-- [ ] Ban → banned user is blocked by middleware → unban restores access
-- [ ] Maintenance mode blocks non-admins, admins still get through
-- [ ] Broadcast reaches all non-banned users and reports sent/failed counts
-- [ ] Killing the process with Ctrl+C logs a clean shutdown, no orphaned tasks
+## Important notes
+- **Instagram reliability:** Instagram often blocks datacenter IPs (Railway included) and changes its pages often. Some links will answer "login required / rate limit". The bot reports this clearly and does not try to get around it. Redeploying pulls the newest `yt-dlp`, which fixes most breakages. `PROXY_URL` lets you route downloads through a proxy you own.
+- **Telegram limit:** bots can send files up to 50 MB; bigger videos are rejected with a clear message.
+- **Token safety:** never paste the bot token into chats or commit it. If it leaked, open @BotFather → `/revoke` and put the new token in Railway Variables.
+- Only download content you have the right to download.

@@ -1,7 +1,7 @@
-*.pyc
 .env
-__pycache__/
 data/
+__pycache__/
+*.pyc
 downloads/
 logs/
 venv/

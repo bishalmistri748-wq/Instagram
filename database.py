@@ -1,326 +1,317 @@
-"""
-database.py — Async SQLite data layer.
-
-All queries are parameterized (no string-formatted SQL) to prevent injection.
-A single aiosqlite connection is shared and guarded by an asyncio.Lock since
-SQLite serializes writers anyway; this keeps behavior predictable under
-aiogram's concurrent handlers.
-"""
+"""Async SQLite layer. Every query is parameterised."""
 from __future__ import annotations
 
 import asyncio
-import datetime as dt
-import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any
 
 import aiosqlite
 
-from config import config
-from utils.logger import logger
-
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
-    user_id         INTEGER PRIMARY KEY,
-    username        TEXT,
-    first_name      TEXT,
-    registered_at   TEXT NOT NULL,
-    last_seen_at    TEXT NOT NULL,
-    is_banned       INTEGER NOT NULL DEFAULT 0,
-    is_premium      INTEGER NOT NULL DEFAULT 0,
-    premium_until   TEXT,
-    download_count  INTEGER NOT NULL DEFAULT 0,
-    fail_count      INTEGER NOT NULL DEFAULT 0
+    user_id        INTEGER PRIMARY KEY,
+    username       TEXT,
+    first_name     TEXT,
+    registered_at  TEXT NOT NULL,
+    last_active    TEXT NOT NULL,
+    status         TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'banned')),
+    premium_until  TEXT,
+    download_count INTEGER NOT NULL DEFAULT 0
 );
-
 CREATE TABLE IF NOT EXISTS downloads (
-    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id         INTEGER NOT NULL,
-    url             TEXT NOT NULL,
-    status          TEXT NOT NULL,          -- 'success' | 'failed'
-    error           TEXT,
-    created_at      TEXT NOT NULL,
-    FOREIGN KEY (user_id) REFERENCES users (user_id)
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id     INTEGER NOT NULL REFERENCES users(user_id),
+    url         TEXT NOT NULL,
+    status      TEXT NOT NULL CHECK (status IN ('success', 'failed')),
+    error       TEXT,
+    file_size   INTEGER NOT NULL DEFAULT 0,
+    files_count INTEGER NOT NULL DEFAULT 0,
+    is_premium  INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL
 );
-
-CREATE TABLE IF NOT EXISTS daily_usage (
-    user_id         INTEGER NOT NULL,
-    usage_date      TEXT NOT NULL,          -- YYYY-MM-DD
-    count           INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (user_id, usage_date)
-);
-
-CREATE TABLE IF NOT EXISTS bot_state (
-    key             TEXT PRIMARY KEY,
-    value           TEXT
+CREATE INDEX IF NOT EXISTS idx_dl_user_time ON downloads(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_dl_time ON downloads(created_at);
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 """
 
 
-def _now_iso() -> str:
-    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
 
 
-def _today() -> str:
-    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+def iso(dt: datetime) -> str:
+    return dt.isoformat(timespec="seconds")
 
 
-@dataclass
-class UserRecord:
+def _parse(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+@dataclass(frozen=True)
+class User:
     user_id: int
-    username: Optional[str]
-    first_name: Optional[str]
+    username: str | None
+    first_name: str | None
     registered_at: str
-    last_seen_at: str
-    is_banned: bool
-    is_premium: bool
-    premium_until: Optional[str]
+    last_active: str
+    status: str
+    premium_until: str | None
     download_count: int
-    fail_count: int
 
     @property
-    def premium_active(self) -> bool:
-        if not self.is_premium:
-            return False
-        if not self.premium_until:
-            return True
-        try:
-            until = dt.datetime.fromisoformat(self.premium_until)
-        except ValueError:
-            return False
-        return dt.datetime.now(dt.timezone.utc) < until
+    def is_banned(self) -> bool:
+        return self.status == "banned"
+
+    @property
+    def is_premium(self) -> bool:
+        until = _parse(self.premium_until)
+        return until is not None and until > utcnow()
+
+
+def _user(row: aiosqlite.Row) -> User:
+    return User(
+        user_id=row["user_id"],
+        username=row["username"],
+        first_name=row["first_name"],
+        registered_at=row["registered_at"],
+        last_active=row["last_active"],
+        status=row["status"],
+        premium_until=row["premium_until"],
+        download_count=row["download_count"],
+    )
 
 
 class Database:
-    def __init__(self, path: str):
-        self.path = path
-        self._conn: Optional[aiosqlite.Connection] = None
-        self._lock = asyncio.Lock()
+    def __init__(self, path: str) -> None:
+        self._path = path
+        self._conn: aiosqlite.Connection | None = None
+        self._write_lock = asyncio.Lock()
+        self._maintenance = False
 
+    # ----- lifecycle -----------------------------------------------------
     async def connect(self) -> None:
-        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = await aiosqlite.connect(self.path)
+        Path(self._path).expanduser().parent.mkdir(parents=True, exist_ok=True)
+        self._conn = await aiosqlite.connect(self._path)
         self._conn.row_factory = aiosqlite.Row
+        await self._conn.execute("PRAGMA journal_mode=WAL")
+        await self._conn.execute("PRAGMA foreign_keys=ON")
         await self._conn.executescript(SCHEMA)
         await self._conn.commit()
-        logger.info("Database connected at %s", self.path)
+        row = await self._one("SELECT value FROM settings WHERE key = 'maintenance'")
+        self._maintenance = bool(row and row["value"] == "1")
 
     async def close(self) -> None:
-        if self._conn:
+        if self._conn is not None:
             await self._conn.close()
-            logger.info("Database connection closed")
+            self._conn = None
 
-    # ---------------- Users ----------------
+    # ----- low-level helpers ---------------------------------------------
+    @property
+    def _db(self) -> aiosqlite.Connection:
+        if self._conn is None:
+            raise RuntimeError("Database is not connected")
+        return self._conn
 
-    async def get_or_create_user(
-        self, user_id: int, username: Optional[str], first_name: Optional[str]
-    ) -> UserRecord:
-        async with self._lock:
-            cur = await self._conn.execute(
-                "SELECT * FROM users WHERE user_id = ?", (user_id,)
+    async def _one(self, sql: str, params: tuple[Any, ...] = ()) -> aiosqlite.Row | None:
+        async with self._db.execute(sql, params) as cur:
+            return await cur.fetchone()
+
+    async def _all(self, sql: str, params: tuple[Any, ...] = ()) -> list[aiosqlite.Row]:
+        async with self._db.execute(sql, params) as cur:
+            return list(await cur.fetchall())
+
+    async def _write(self, sql: str, params: tuple[Any, ...] = ()) -> int:
+        async with self._write_lock:
+            cur = await self._db.execute(sql, params)
+            await self._db.commit()
+            count = cur.rowcount
+            await cur.close()
+            return count
+
+    # ----- users ---------------------------------------------------------
+    async def ensure_user(self, user_id: int, username: str | None, first_name: str | None) -> User:
+        """Create the user if new, otherwise refresh name/last_active (at most once a minute)."""
+        now = utcnow()
+        row = await self._one("SELECT * FROM users WHERE user_id = ?", (user_id,))
+        if row is None:
+            await self._write(
+                "INSERT INTO users (user_id, username, first_name, registered_at, last_active) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id) DO NOTHING",
+                (user_id, username, first_name, iso(now), iso(now)),
             )
-            row = await cur.fetchone()
-            now = _now_iso()
-            if row is None:
-                await self._conn.execute(
-                    """INSERT INTO users
-                       (user_id, username, first_name, registered_at, last_seen_at)
-                       VALUES (?, ?, ?, ?, ?)""",
-                    (user_id, username, first_name, now, now),
-                )
-                await self._conn.commit()
-                cur = await self._conn.execute(
-                    "SELECT * FROM users WHERE user_id = ?", (user_id,)
-                )
-                row = await cur.fetchone()
-                logger.info("New user registered: %s (%s)", user_id, username)
-            else:
-                await self._conn.execute(
-                    """UPDATE users SET username = ?, first_name = ?, last_seen_at = ?
-                       WHERE user_id = ?""",
-                    (username, first_name, now, user_id),
-                )
-                await self._conn.commit()
-            return self._row_to_user(row)
+            row = await self._one("SELECT * FROM users WHERE user_id = ?", (user_id,))
+            return _user(row)  # type: ignore[arg-type]
 
-    async def get_user(self, user_id: int) -> Optional[UserRecord]:
-        cur = await self._conn.execute(
-            "SELECT * FROM users WHERE user_id = ?", (user_id,)
+        user = _user(row)
+        last = _parse(user.last_active) or now
+        if (now - last).total_seconds() > 60 or user.username != username or user.first_name != first_name:
+            await self._write(
+                "UPDATE users SET username = ?, first_name = ?, last_active = ? WHERE user_id = ?",
+                (username, first_name, iso(now), user_id),
+            )
+            user = replace(user, username=username, first_name=first_name, last_active=iso(now))
+        return user
+
+    async def get_user(self, user_id: int) -> User | None:
+        row = await self._one("SELECT * FROM users WHERE user_id = ?", (user_id,))
+        return _user(row) if row else None
+
+    async def find_user(self, query: str) -> User | None:
+        query = query.strip()
+        if query.lstrip("-").isdigit():
+            return await self.get_user(int(query))
+        name = query.lstrip("@")
+        if not name:
+            return None
+        row = await self._one("SELECT * FROM users WHERE username = ? COLLATE NOCASE", (name,))
+        return _user(row) if row else None
+
+    async def set_status(self, user_id: int, status: str) -> bool:
+        if status not in ("active", "banned"):
+            raise ValueError("invalid status")
+        return await self._write("UPDATE users SET status = ? WHERE user_id = ?", (status, user_id)) > 0
+
+    async def grant_premium(self, user_id: int, days: int) -> datetime | None:
+        """Add ``days`` of premium (extends an active subscription). None if the user is unknown."""
+        user = await self.get_user(user_id)
+        if user is None:
+            return None
+        now = utcnow()
+        current = _parse(user.premium_until)
+        base = current if current and current > now else now
+        until = (base + timedelta(days=days)).replace(microsecond=0)
+        await self._write("UPDATE users SET premium_until = ? WHERE user_id = ?", (iso(until), user_id))
+        return until
+
+    async def revoke_premium(self, user_id: int) -> bool:
+        return await self._write("UPDATE users SET premium_until = NULL WHERE user_id = ?", (user_id,)) > 0
+
+    async def count_users(self) -> int:
+        row = await self._one("SELECT COUNT(*) AS c FROM users")
+        return int(row["c"]) if row else 0
+
+    async def list_users(self, offset: int, limit: int) -> list[User]:
+        rows = await self._all("SELECT * FROM users ORDER BY registered_at DESC, user_id DESC LIMIT ? OFFSET ?", (limit, offset))
+        return [_user(r) for r in rows]
+
+    async def broadcast_ids(self) -> list[int]:
+        rows = await self._all("SELECT user_id FROM users WHERE status = 'active'")
+        return [int(r["user_id"]) for r in rows]
+
+    # ----- downloads -----------------------------------------------------
+    async def count_success_today(self, user_id: int) -> int:
+        start = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+        row = await self._one(
+            "SELECT COUNT(*) AS c FROM downloads WHERE user_id = ? AND status = 'success' AND created_at >= ?",
+            (user_id, iso(start)),
         )
-        row = await cur.fetchone()
-        return self._row_to_user(row) if row else None
-
-    async def set_banned(self, user_id: int, banned: bool) -> None:
-        async with self._lock:
-            await self._conn.execute(
-                "UPDATE users SET is_banned = ? WHERE user_id = ?",
-                (1 if banned else 0, user_id),
-            )
-            await self._conn.commit()
-
-    async def set_premium(self, user_id: int, days: Optional[int]) -> None:
-        """days=None -> lifetime premium. days=0 -> revoke."""
-        async with self._lock:
-            if days == 0:
-                await self._conn.execute(
-                    "UPDATE users SET is_premium = 0, premium_until = NULL WHERE user_id = ?",
-                    (user_id,),
-                )
-            elif days is None:
-                await self._conn.execute(
-                    "UPDATE users SET is_premium = 1, premium_until = NULL WHERE user_id = ?",
-                    (user_id,),
-                )
-            else:
-                until = (
-                    dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=days)
-                ).isoformat(timespec="seconds")
-                await self._conn.execute(
-                    "UPDATE users SET is_premium = 1, premium_until = ? WHERE user_id = ?",
-                    (until, user_id),
-                )
-            await self._conn.commit()
-
-    async def increment_download_count(self, user_id: int, success: bool) -> None:
-        async with self._lock:
-            if success:
-                await self._conn.execute(
-                    "UPDATE users SET download_count = download_count + 1 WHERE user_id = ?",
-                    (user_id,),
-                )
-            else:
-                await self._conn.execute(
-                    "UPDATE users SET fail_count = fail_count + 1 WHERE user_id = ?",
-                    (user_id,),
-                )
-            await self._conn.commit()
+        return int(row["c"]) if row else 0
 
     async def log_download(
-        self, user_id: int, url: str, status: str, error: Optional[str] = None
+        self,
+        user_id: int,
+        url: str,
+        status: str,
+        error: str | None,
+        file_size: int,
+        files_count: int,
+        is_premium: bool,
     ) -> None:
-        async with self._lock:
-            await self._conn.execute(
-                """INSERT INTO downloads (user_id, url, status, error, created_at)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (user_id, url, status, error, _now_iso()),
+        async with self._write_lock:
+            await self._db.execute(
+                "INSERT INTO downloads (user_id, url, status, error, file_size, files_count, is_premium, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (user_id, url, status, error, file_size, files_count, int(is_premium), iso(utcnow())),
             )
-            await self._conn.commit()
+            if status == "success":
+                await self._db.execute(
+                    "UPDATE users SET download_count = download_count + 1 WHERE user_id = ?", (user_id,)
+                )
+            await self._db.commit()
 
-    # ---------------- Daily quota ----------------
-
-    async def get_today_usage(self, user_id: int) -> int:
-        cur = await self._conn.execute(
-            "SELECT count FROM daily_usage WHERE user_id = ? AND usage_date = ?",
-            (user_id, _today()),
+    async def user_stats(self, user_id: int) -> dict[str, Any]:
+        row = await self._one(
+            "SELECT COUNT(*) AS total, "
+            "COALESCE(SUM(status = 'success'), 0) AS success, "
+            "COALESCE(SUM(status = 'failed'), 0) AS failed, "
+            "COALESCE(SUM(CASE WHEN status = 'success' THEN file_size ELSE 0 END), 0) AS bytes, "
+            "COALESCE(SUM(CASE WHEN status = 'success' AND is_premium = 1 THEN 1 ELSE 0 END), 0) AS premium_success, "
+            "COALESCE(SUM(CASE WHEN status = 'success' AND is_premium = 1 THEN file_size ELSE 0 END), 0) AS premium_bytes "
+            "FROM downloads WHERE user_id = ?",
+            (user_id,),
         )
-        row = await cur.fetchone()
-        return row["count"] if row else 0
-
-    async def increment_today_usage(self, user_id: int) -> int:
-        async with self._lock:
-            today = _today()
-            await self._conn.execute(
-                """INSERT INTO daily_usage (user_id, usage_date, count)
-                   VALUES (?, ?, 1)
-                   ON CONFLICT(user_id, usage_date)
-                   DO UPDATE SET count = count + 1""",
-                (user_id, today),
-            )
-            await self._conn.commit()
-            cur = await self._conn.execute(
-                "SELECT count FROM daily_usage WHERE user_id = ? AND usage_date = ?",
-                (user_id, today),
-            )
-            row = await cur.fetchone()
-            return row["count"] if row else 0
-
-    # ---------------- Admin / stats ----------------
-
-    async def get_stats(self) -> dict:
-        cur = await self._conn.execute("SELECT COUNT(*) AS c FROM users")
-        total_users = (await cur.fetchone())["c"]
-
-        cur = await self._conn.execute(
-            "SELECT COUNT(*) AS c FROM users WHERE last_seen_at >= ?",
-            ((dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)).isoformat(timespec="seconds"),),
+        recent = await self._all(
+            "SELECT url, status, created_at FROM downloads WHERE user_id = ? ORDER BY id DESC LIMIT 5", (user_id,)
         )
-        active_users = (await cur.fetchone())["c"]
+        data = dict(row) if row else {}
+        data["today"] = await self.count_success_today(user_id)
+        data["recent"] = [dict(r) for r in recent]
+        return data
 
-        cur = await self._conn.execute(
-            "SELECT COUNT(*) AS c FROM downloads WHERE status = 'success'"
+    async def global_stats(self) -> dict[str, Any]:
+        now = utcnow()
+        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        users = await self._one(
+            "SELECT COUNT(*) AS total, "
+            "COALESCE(SUM(status = 'banned'), 0) AS banned, "
+            "COALESCE(SUM(premium_until IS NOT NULL AND premium_until > ?), 0) AS premium, "
+            "COALESCE(SUM(last_active >= ?), 0) AS active_24h, "
+            "COALESCE(SUM(last_active >= ?), 0) AS active_7d "
+            "FROM users",
+            (iso(now), iso(now - timedelta(hours=24)), iso(now - timedelta(days=7))),
         )
-        success = (await cur.fetchone())["c"]
-
-        cur = await self._conn.execute(
-            "SELECT COUNT(*) AS c FROM downloads WHERE status = 'failed'"
+        dls = await self._one(
+            "SELECT COUNT(*) AS total, "
+            "COALESCE(SUM(status = 'success'), 0) AS success, "
+            "COALESCE(SUM(status = 'failed'), 0) AS failed, "
+            "COALESCE(SUM(created_at >= ?), 0) AS today, "
+            "COALESCE(SUM(CASE WHEN status = 'success' THEN file_size ELSE 0 END), 0) AS bytes, "
+            "COALESCE(SUM(CASE WHEN status = 'success' AND is_premium = 1 THEN 1 ELSE 0 END), 0) AS premium_success "
+            "FROM downloads",
+            (iso(day_start),),
         )
-        failed = (await cur.fetchone())["c"]
-
-        cur = await self._conn.execute(
-            "SELECT COUNT(*) AS c FROM users WHERE is_premium = 1"
+        per_day = await self._all(
+            "SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS total, COALESCE(SUM(status = 'success'), 0) AS ok "
+            "FROM downloads WHERE created_at >= ? GROUP BY day ORDER BY day DESC",
+            (iso(day_start - timedelta(days=6)),),
         )
-        premium = (await cur.fetchone())["c"]
-
-        cur = await self._conn.execute(
-            "SELECT COUNT(*) AS c FROM users WHERE is_banned = 1"
+        top_users = await self._all(
+            "SELECT u.user_id, u.username, u.first_name, COUNT(*) AS c FROM downloads d "
+            "JOIN users u ON u.user_id = d.user_id WHERE d.status = 'success' "
+            "GROUP BY d.user_id ORDER BY c DESC LIMIT 5"
         )
-        banned = (await cur.fetchone())["c"]
-
+        top_errors = await self._all(
+            "SELECT COALESCE(error, 'unknown') AS error, COUNT(*) AS c FROM downloads "
+            "WHERE status = 'failed' GROUP BY error ORDER BY c DESC LIMIT 5"
+        )
         return {
-            "total_users": total_users,
-            "active_users_24h": active_users,
-            "total_downloads": success + failed,
-            "successful_downloads": success,
-            "failed_downloads": failed,
-            "premium_users": premium,
-            "banned_users": banned,
+            "users": dict(users) if users else {},
+            "downloads": dict(dls) if dls else {},
+            "per_day": [dict(r) for r in per_day],
+            "top_users": [dict(r) for r in top_users],
+            "top_errors": [dict(r) for r in top_errors],
         }
 
-    async def all_user_ids(self, only_active: bool = False) -> list[int]:
-        cur = await self._conn.execute(
-            "SELECT user_id FROM users WHERE is_banned = 0"
-        )
-        rows = await cur.fetchall()
-        return [r["user_id"] for r in rows]
-
-    async def get_maintenance(self) -> bool:
-        cur = await self._conn.execute(
-            "SELECT value FROM bot_state WHERE key = 'maintenance'"
-        )
-        row = await cur.fetchone()
-        return bool(row and row["value"] == "1")
+    # ----- settings ------------------------------------------------------
+    @property
+    def maintenance(self) -> bool:
+        return self._maintenance
 
     async def set_maintenance(self, enabled: bool) -> None:
-        async with self._lock:
-            await self._conn.execute(
-                """INSERT INTO bot_state (key, value) VALUES ('maintenance', ?)
-                   ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
-                ("1" if enabled else "0",),
-            )
-            await self._conn.commit()
-
-    @staticmethod
-    def _row_to_user(row: aiosqlite.Row) -> UserRecord:
-        return UserRecord(
-            user_id=row["user_id"],
-            username=row["username"],
-            first_name=row["first_name"],
-            registered_at=row["registered_at"],
-            last_seen_at=row["last_seen_at"],
-            is_banned=bool(row["is_banned"]),
-            is_premium=bool(row["is_premium"]),
-            premium_until=row["premium_until"],
-            download_count=row["download_count"],
-            fail_count=row["fail_count"],
+        await self._write(
+            "INSERT INTO settings (key, value) VALUES ('maintenance', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            ("1" if enabled else "0",),
         )
-
-
-# Resolve sqlite path from DATABASE_URL (sqlite:///path/to.db)
-def _resolve_sqlite_path(database_url: str) -> str:
-    if database_url.startswith("sqlite:///"):
-        return database_url[len("sqlite:///"):]
-    return database_url
-
-
-db = Database(_resolve_sqlite_path(config.database_url))
+        self._maintenance = enabled

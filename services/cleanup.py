@@ -1,40 +1,68 @@
-"""
-services/cleanup.py — Removes downloaded media after it's been sent, and
-sweeps any orphaned files left behind by a crash or a failed send so the
-download directory never grows unbounded.
-"""
+"""Temporary directory management and periodic cleanup."""
 from __future__ import annotations
 
 import asyncio
+import shutil
 import time
+import uuid
 from pathlib import Path
 
-from config import config
-from utils.logger import logger
+from utils.logger import get_logger
 
-_ORPHAN_MAX_AGE_SECONDS = 3600  # sweep anything older than 1 hour
-
-
-def delete_file(path: Path) -> None:
-    try:
-        if path.exists():
-            path.unlink()
-            logger.debug("Cleaned up temp file: %s", path)
-    except OSError as exc:
-        logger.warning("Failed to delete temp file %s: %s", path, exc)
+log = get_logger(__name__)
 
 
-async def sweep_orphans_forever(interval_seconds: int = 900) -> None:
-    """Background task: periodically deletes stale files in the download
-    directory (e.g. left over from a crash mid-send)."""
-    dest_dir = config.download_dir
-    while True:
+class TempManager:
+    def __init__(self, root: Path, ttl_seconds: int) -> None:
+        self.root = root
+        self._ttl = ttl_seconds
+
+    def prepare(self) -> None:
+        """Create the root and wipe leftovers from a previous run."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        for child in self.root.iterdir():
+            self._delete(child)
+
+    def new_job_dir(self, user_id: int) -> Path:
+        path = self.root / f"{user_id}_{uuid.uuid4().hex[:12]}"
+        path.mkdir(parents=True, exist_ok=False)
+        return path
+
+    async def remove(self, path: Path) -> None:
+        await asyncio.to_thread(self._delete, path)
+
+    def _delete(self, path: Path) -> None:
         try:
-            now = time.time()
-            if dest_dir.exists():
-                for f in dest_dir.iterdir():
-                    if f.is_file() and (now - f.stat().st_mtime) > _ORPHAN_MAX_AGE_SECONDS:
-                        delete_file(f)
-        except Exception as exc:  # noqa: BLE001 — never let the sweeper die
-            logger.warning("Orphan sweep error: %s", exc)
-        await asyncio.sleep(interval_seconds)
+            resolved = path.resolve()
+            if not resolved.is_relative_to(self.root.resolve()) or resolved == self.root.resolve():
+                log.error("Refusing to delete path outside temp root: %s", path)
+                return
+            if resolved.is_dir():
+                shutil.rmtree(resolved, ignore_errors=True)
+            else:
+                resolved.unlink(missing_ok=True)
+        except OSError as exc:
+            log.warning("Cleanup failed for %s: %s", path, exc)
+
+    def _sweep(self) -> int:
+        removed = 0
+        cutoff = time.time() - self._ttl
+        for child in self.root.iterdir():
+            try:
+                if child.stat().st_mtime < cutoff:
+                    self._delete(child)
+                    removed += 1
+            except OSError:
+                continue
+        return removed
+
+    async def sweeper(self, interval: int = 300) -> None:
+        """Background loop; start exactly once from main()."""
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                removed = await asyncio.to_thread(self._sweep)
+                if removed:
+                    log.info("Temp sweeper removed %d stale item(s)", removed)
+            except Exception:  # noqa: BLE001
+                log.exception("Temp sweeper iteration failed")
