@@ -59,7 +59,7 @@ class Config:
 def load_config() -> Config:
     load_dotenv()
 
-    token = "9160919135:AAHu4lcxINXFRa1stdDbkM6EG4Eo7KIjYQk"
+    token = "9160919135:AAFkDOTzOEapiTv52Z81lmMEXpmseGISO60"
     if not token or ":" not in token:
         raise ConfigError("BOT_TOKEN is missing or invalid. Set it in your environment (Railway Variables or .env).")
 

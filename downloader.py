@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 import threading
 from concurrent.futures import Future
 from dataclasses import dataclass
@@ -19,12 +20,24 @@ log = get_logger(__name__)
 ProgressCallback = Callable[[int, "int | None", "float | None"], Awaitable[None]]
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".webm", ".mkv"}
+AUDIO_EXTENSIONS = {".mp3"}
+
+# Instagram often serves video and audio as separate streams: download both and merge them with ffmpeg,
+# otherwise the video can end up without sound. H.264 + AAC is preferred because Telegram plays it everywhere.
+_VIDEO_FORMAT_MERGE = "bv*[ext=mp4][vcodec^=avc]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b"
+_VIDEO_FORMAT_NO_FFMPEG = "b[ext=mp4]/b"
+
+
+def ffmpeg_available() -> bool:
+    return shutil.which("ffmpeg") is not None
 
 _MESSAGES = {
     "restricted": "Instagram wouldn't serve this link without a login. The post may be private or restricted, "
                   "or Instagram is limiting requests right now.",
     "not_found": "This post could not be found. It may have been deleted or the link is wrong.",
     "no_video": "This post doesn't contain a downloadable video.",
+    "no_audio": "This post doesn't contain downloadable audio.",
+    "no_ffmpeg": "MP3 conversion isn't available on this server right now.",
     "unsupported": "This kind of link isn't supported. Send a public Reel, video post or carousel link.",
     "too_large": "The video is larger than Telegram allows bots to send.",
     "timeout": "The download took too long and was stopped. Please try again.",
@@ -116,6 +129,7 @@ def _run(
     progress: ProgressCallback | None,
     loop: asyncio.AbstractEventLoop,
     cancel: threading.Event,
+    audio: bool,
 ) -> RawResult:
     state = {"reason": None}
 
@@ -138,8 +152,6 @@ def _run(
 
     options: dict = {
         "outtmpl": str(work_dir / "%(id)s_%(playlist_index|0)s.%(ext)s"),
-        "format": "best[ext=mp4]/bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b",
-        "merge_output_format": "mp4",
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
@@ -153,6 +165,17 @@ def _run(
         "ignoreconfig": True,
         "restrictfilenames": True,
     }
+    if audio:
+        options["format"] = "bestaudio/best"
+        options["postprocessors"] = [
+            {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}
+        ]
+    elif ffmpeg_available():
+        options["format"] = _VIDEO_FORMAT_MERGE
+        options["merge_output_format"] = "mp4"
+    else:
+        log.warning("ffmpeg not found: videos may have no sound. Install ffmpeg.")
+        options["format"] = _VIDEO_FORMAT_NO_FFMPEG
     if proxy:
         options["proxy"] = proxy
 
@@ -180,6 +203,7 @@ def _run(
     if not candidates:
         candidates = [(p, info) for p in sorted(work_dir.iterdir()) if p.is_file()]
 
+    allowed = AUDIO_EXTENSIONS if audio else VIDEO_EXTENSIONS
     files: list[DownloadedFile] = []
     seen: set[Path] = set()
     skipped = oversize = 0
@@ -187,7 +211,7 @@ def _run(
         if path in seen or not path.is_file() or path.suffix == ".part":
             continue
         seen.add(path)
-        if path.suffix.lower() not in VIDEO_EXTENSIONS:
+        if path.suffix.lower() not in allowed:
             skipped += 1
             continue
         size = path.stat().st_size
@@ -198,7 +222,7 @@ def _run(
         files.append(DownloadedFile(path, size, _int(entry.get("width")), _int(entry.get("height")), _int(entry.get("duration"))))
 
     if not files:
-        raise DownloadError("too_large" if oversize else "no_video")
+        raise DownloadError("too_large" if oversize else ("no_audio" if audio else "no_video"))
 
     text = (info.get("description") or info.get("title") or "").strip()
     title = text.splitlines()[0][:150] if text else ""
@@ -216,8 +240,11 @@ async def download_media(
     retries: int,
     proxy: str = "",
     progress: ProgressCallback | None = None,
+    audio: bool = False,
 ) -> RawResult:
     """Download in a worker thread with a hard timeout and retries on transient network errors."""
+    if audio and not ffmpeg_available():
+        raise DownloadError("no_ffmpeg")
     loop = asyncio.get_running_loop()
     cancel = threading.Event()
     try:
@@ -226,7 +253,7 @@ async def download_media(
             while True:
                 try:
                     return await asyncio.to_thread(
-                        _run, url, work_dir, max_bytes, max_items, proxy, progress, loop, cancel
+                        _run, url, work_dir, max_bytes, max_items, proxy, progress, loop, cancel, audio
                     )
                 except DownloadError as exc:
                     if exc.transient and attempt < retries:

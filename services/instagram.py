@@ -30,8 +30,10 @@ class InstagramService:
         self._config = config
         self._temp = temp
 
-    async def fetch(self, url: str, user_id: int, progress: ProgressCallback | None = None) -> MediaBundle:
-        """Download the video(s) of a public post. The caller must remove ``bundle.work_dir``."""
+    async def fetch(
+        self, url: str, user_id: int, progress: ProgressCallback | None = None, audio: bool = False
+    ) -> MediaBundle:
+        """Download the video(s) (or MP3 audio when ``audio``) of a public post. The caller must remove ``bundle.work_dir``."""
         work_dir = self._temp.new_job_dir(user_id)
         try:
             result = await download_media(
@@ -43,6 +45,7 @@ class InstagramService:
                 retries=self._config.download_retries,
                 proxy=self._config.proxy_url,
                 progress=progress,
+                audio=audio,
             )
         except BaseException:
             await self._temp.remove(work_dir)

@@ -15,6 +15,7 @@ from aiogram.types import BotCommand, BotCommandScopeChat
 
 from config import Config, ConfigError, load_config
 from database import Database
+from downloader import ffmpeg_available
 from handlers import admin, download, premium, profile, start
 from middlewares import AccessMiddleware
 from services.cleanup import TempManager
@@ -70,6 +71,9 @@ async def run() -> int:
     setup_logging(config.log_level)
     if not config.admin_ids:
         log.warning("ADMIN_IDS is empty: nobody can use the admin panel")
+
+    if not ffmpeg_available():
+        log.warning("ffmpeg not found: videos may have no sound and MP3 is unavailable")
 
     db = Database(config.db_path)
     await db.connect()

@@ -44,6 +44,15 @@ def download_prompt() -> InlineKeyboardMarkup:
     return back_to_menu()
 
 
+def format_choice(kind: str, code: str) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    b.button(text="🎬 Video", callback_data=f"dl:v:{kind}:{code}")
+    b.button(text="🎵 MP3 Audio", callback_data=f"dl:a:{kind}:{code}")
+    b.button(text="✖️ Cancel", callback_data=MENU_HOME)
+    b.adjust(2, 1)
+    return b.as_markup()
+
+
 def after_download() -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
     b.button(text="📥 Download Another", callback_data=MENU_DOWNLOAD)

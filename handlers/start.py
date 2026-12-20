@@ -29,7 +29,7 @@ HELP_TEXT = (
     "📖 <b>How To Use</b>\n\n"
     "1️⃣ Open Instagram and copy the link of a <b>public</b> Reel or video post.\n"
     "2️⃣ Paste the link here in the chat.\n"
-    "3️⃣ Wait a few seconds — your video arrives automatically. 🎉\n\n"
+    "3️⃣ Choose <b>🎬 Video</b> (with sound) or <b>🎵 MP3</b> (audio only).\n4️⃣ Wait a few seconds — your file arrives automatically. 🎉\n\n"
     "✅ <b>Supported</b>\n"
     "• Reels\n• Public video posts\n• Carousel posts containing videos\n\n"
     "❌ <b>Not supported</b>\n"

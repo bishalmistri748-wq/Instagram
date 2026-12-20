@@ -5,6 +5,7 @@ Python 3.11+ · aiogram 3 · yt-dlp · SQLite · built for Railway.
 
 ## Features
 - Reels, public video posts, carousel videos (photos are skipped), auto link detection
+- After a link you choose **🎬 Video** (with sound) or **🎵 MP3** (audio only, no video)
 - Premium inline UI: 📥 Download Video · 📊 My Statistics · 👤 My Profile · ⭐ Premium Features · 📖 How To Use · 💬 Support
 - Real download progress (bar, size, speed), async downloads, duplicate protection, timeout, file-size check, temp cleanup
 - Priority queue: Premium/admin jobs run before free jobs
@@ -31,7 +32,7 @@ pip install -r requirements.txt
 cp .env.example .env        # then edit BOT_TOKEN and ADMIN_IDS
 python main.py
 ```
-Install `ffmpeg` locally too (needed when Instagram serves separate video/audio streams).
+Install `ffmpeg` locally too. It is required for video **with sound** (Instagram serves video and audio separately) and for MP3. On Railway it is installed by `nixpacks.toml`; the log shows a warning at startup if it is missing.
 
 ## Deploy on Railway
 1. Push this folder to a **private** GitHub repo (`.env` is git-ignored).
