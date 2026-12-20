@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 import signal
 import sys
 
@@ -15,7 +16,7 @@ from aiogram.types import BotCommand, BotCommandScopeChat
 
 from config import Config, ConfigError, load_config
 from database import Database
-from downloader import ffmpeg_available
+from downloader import setup_ffmpeg
 from handlers import admin, download, premium, profile, start
 from middlewares import AccessMiddleware
 from services.cleanup import TempManager
@@ -72,7 +73,9 @@ async def run() -> int:
     if not config.admin_ids:
         log.warning("ADMIN_IDS is empty: nobody can use the admin panel")
 
-    if not ffmpeg_available():
+    if setup_ffmpeg():
+        log.info("ffmpeg ready: %s", shutil.which("ffmpeg"))
+    else:
         log.warning("ffmpeg not found: videos may have no sound and MP3 is unavailable")
 
     db = Database(config.db_path)

@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
+import tempfile
 import threading
 from concurrent.futures import Future
 from dataclasses import dataclass
@@ -30,6 +32,39 @@ _VIDEO_FORMAT_NO_FFMPEG = "b[ext=mp4]/b"
 
 def ffmpeg_available() -> bool:
     return shutil.which("ffmpeg") is not None
+
+
+def setup_ffmpeg() -> bool:
+    """Make sure an ffmpeg binary is on PATH.
+
+    Uses the system ffmpeg when present. Otherwise falls back to the static binary shipped with the
+    ``imageio-ffmpeg`` pip package, so no apt/nix package is needed on the hosting platform.
+    """
+    if ffmpeg_available():
+        return True
+    try:
+        import imageio_ffmpeg
+
+        exe = Path(imageio_ffmpeg.get_ffmpeg_exe())
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Bundled ffmpeg unavailable: %s", exc)
+        return False
+    bin_dir = Path(tempfile.gettempdir()) / "igbot_bin"
+    try:
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        link = bin_dir / "ffmpeg"
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        try:
+            link.symlink_to(exe)
+        except OSError:
+            shutil.copy2(exe, link)
+            link.chmod(0o755)
+    except OSError as exc:
+        log.warning("Could not prepare bundled ffmpeg: %s", exc)
+        return False
+    os.environ["PATH"] = f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+    return ffmpeg_available()
 
 _MESSAGES = {
     "restricted": "Instagram wouldn't serve this link without a login. The post may be private or restricted, "
